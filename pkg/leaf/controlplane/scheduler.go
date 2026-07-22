@@ -9,6 +9,7 @@ type WorkerState struct {
 	Index     int
 	Instances int
 	InFlight  int
+	Runtime   string
 }
 
 // WorkerScheduler decides which worker to use for calls and scaling requests.
@@ -16,11 +17,11 @@ type WorkerScheduler interface {
 	// PickForCall implements an algorithm that decides which worker to use for a call.
 	// It receives a full copy of the worker states.
 	// It should return -1 if none is found.
-	PickForCall(state []WorkerState, maxConcurrency int) int
+	PickForCall(state []WorkerState, maxConcurrency int, requiredRuntime string) int
 	// PickForScale implements an algorithm that decides which worker to use for a scaling request.
 	// It receives a full copy of the worker states.
 	// It should return -1 if none is found.
-	PickForScale(state []WorkerState, maxInstancesPerWorker int) (int, bool)
+	PickForScale(state []WorkerState, maxInstancesPerWorker int, requiredRuntime string) (int, bool)
 }
 
 // balancedRoundRobin is a simple scheduler that distributes calls and scaling requests evenly across all workers.
@@ -39,7 +40,7 @@ func newBalancedRoundRobin(workerCount int) *balancedRoundRobin {
 	return &balancedRoundRobin{workerCount: workerCount}
 }
 
-func (b *balancedRoundRobin) PickForCall(state []WorkerState, maxConcurrency int) int {
+func (b *balancedRoundRobin) PickForCall(state []WorkerState, maxConcurrency int, requiredRuntime string) int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if maxConcurrency <= 0 {
@@ -56,6 +57,12 @@ func (b *balancedRoundRobin) PickForCall(state []WorkerState, maxConcurrency int
 	for i := range n {
 		idx := (b.nextCall + i) % n
 		snapshot := state[idx]
+
+		//Skip workers with different runtime configured than the request
+		if requiredRuntime != "" && snapshot.Runtime != requiredRuntime {
+			continue
+		}
+
 		available := snapshot.Instances*maxConcurrency - snapshot.InFlight
 		if available > 0 {
 			b.nextCall = (idx + 1) % n
@@ -65,7 +72,7 @@ func (b *balancedRoundRobin) PickForCall(state []WorkerState, maxConcurrency int
 	return -1
 }
 
-func (b *balancedRoundRobin) PickForScale(state []WorkerState, maxInstancesPerWorker int) (int, bool) {
+func (b *balancedRoundRobin) PickForScale(state []WorkerState, maxInstancesPerWorker int, requiredRuntime string) (int, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	n := len(state)
@@ -79,6 +86,12 @@ func (b *balancedRoundRobin) PickForScale(state []WorkerState, maxInstancesPerWo
 	for i := range n {
 		idx := (b.nextScale + i) % n
 		snapshot := state[idx]
+
+		//Skip workers with different runtime configured than the request
+		if requiredRuntime != "" && snapshot.Runtime != requiredRuntime {
+			continue
+		}
+
 		if maxInstancesPerWorker <= 0 || snapshot.Instances < maxInstancesPerWorker {
 			b.nextScale = (idx + 1) % n
 			return snapshot.Index, true

@@ -8,13 +8,17 @@ x-worker-template: &worker-template
   volumes:
     - /var/run/docker.sock:/var/run/docker.sock
     - function-logs:/root/functions/logs
+    - ../functions:/app/functions:ro
   networks:
     hyperfaas-network:
   environment: &worker-environment
     LOG_LEVEL: ${LOG_LEVEL:-info}
     RUNTIME_TYPE: ${RUNTIME_TYPE:-docker}
+    IMAGE_STORE_ADDRESS: http://imagestore:8080
   depends_on:
     etcd:
+      condition: service_healthy
+    imagestore:
       condition: service_healthy
 
 services:
@@ -50,7 +54,7 @@ services:
       - "50001:50001"
     environment:
       <<: *worker-environment
-    command: ["./app", "-address=0.0.0.0:50001", "-runtime=${RUNTIME_TYPE}", "-log-level=${LOG_LEVEL}", "-log-format=text", "--auto-remove=true", "-containerized=true", "-update-buffer-size=100000", "-service-name=worker-a-1", "-network-name=hyperfaas_hyperfaas-network", "-etcd-endpoint=etcd:2379"]
+    command: ["./app", "-address=0.0.0.0:50001","-invocation-address=worker-A-1:50001", "-runtime=${RUNTIME_TYPE}", "-log-level=${LOG_LEVEL}", "-log-format=text", "--auto-remove=true", "-containerized=true", "-update-buffer-size=100000", "-service-name=worker-a-1", "-network-name=hyperfaas_hyperfaas-network", "-etcd-endpoint=etcd:2379"]
     healthcheck:
       test: ["CMD", "nc", "-z", "localhost", "50001"]
       interval: 3s
@@ -65,7 +69,7 @@ services:
       - "50002:50002"
     environment:
       <<: *worker-environment
-    command: ["./app", "-address=0.0.0.0:50002", "-runtime=${RUNTIME_TYPE}", "-log-level=${LOG_LEVEL}", "-log-format=text", "--auto-remove=true", "-containerized=true", "-update-buffer-size=100000", "-service-name=worker-a-2", "-network-name=hyperfaas_hyperfaas-network", "-etcd-endpoint=etcd:2379"]
+    command: ["./app", "-address=0.0.0.0:50002","-invocation-address=worker-A-2:50002", "-runtime=${RUNTIME_TYPE}", "-log-level=${LOG_LEVEL}", "-log-format=text", "--auto-remove=true", "-containerized=true", "-update-buffer-size=100000", "-service-name=worker-a-2", "-network-name=hyperfaas_hyperfaas-network", "-etcd-endpoint=etcd:2379"]
     healthcheck:
       test: ["CMD", "nc", "-z", "localhost", "50002"]
       interval: 3s
@@ -80,7 +84,7 @@ services:
       - "50003:50003"
     environment:
       <<: *worker-environment
-    command: ["./app", "-address=0.0.0.0:50003", "-runtime=${RUNTIME_TYPE}", "-log-level=${LOG_LEVEL}", "-log-format=text", "--auto-remove=true", "-containerized=true", "-update-buffer-size=100000", "-service-name=worker-b-1", "-network-name=hyperfaas_hyperfaas-network", "-etcd-endpoint=etcd:2379"]
+    command: ["./app", "-address=0.0.0.0:50003","-invocation-address=worker-B-1:50003", "-runtime=${RUNTIME_TYPE}", "-log-level=${LOG_LEVEL}", "-log-format=text", "--auto-remove=true", "-containerized=true", "-update-buffer-size=100000", "-service-name=worker-b-1", "-network-name=hyperfaas_hyperfaas-network", "-etcd-endpoint=etcd:2379"]
     healthcheck:
       test: ["CMD", "nc", "-z", "localhost", "50003"]
       interval: 3s
@@ -95,7 +99,7 @@ services:
       - "50004:50004"
     environment:
       <<: *worker-environment
-    command: ["./app", "-address=0.0.0.0:50004", "-runtime=${RUNTIME_TYPE}", "-log-level=${LOG_LEVEL}", "-log-format=text", "--auto-remove=true", "-containerized=true", "-update-buffer-size=100000", "-service-name=worker-b-2", "-network-name=hyperfaas_hyperfaas-network", "-etcd-endpoint=etcd:2379"]
+    command: ["./app", "-address=0.0.0.0:50004","-invocation-address=worker-B-2:50004","-runtime=${RUNTIME_TYPE}", "-log-level=${LOG_LEVEL}", "-log-format=text", "--auto-remove=true", "-containerized=true", "-update-buffer-size=100000", "-service-name=worker-b-2", "-network-name=hyperfaas_hyperfaas-network", "-etcd-endpoint=etcd:2379"]
     healthcheck:
       test: ["CMD", "nc", "-z", "localhost", "50004"]
       interval: 3s
@@ -131,7 +135,7 @@ services:
         "-worker-addr=worker-A-1:50001",
         "-worker-addr=worker-A-2:50002",
         "-scale-to-zero-after=10s",
-        "-max-instances-per-worker=4",
+        "-max-instances-per-worker=40",
         "-etcd-endpoint=etcd:2379"
       ]
     healthcheck:
@@ -176,7 +180,7 @@ services:
         "-worker-addr=worker-B-1:50003",
         "-worker-addr=worker-B-2:50004",
         "-scale-to-zero-after=10s",
-        "-max-instances-per-worker=4",
+        "-max-instances-per-worker=40",
         "-etcd-endpoint=etcd:2379"
       ]
     healthcheck:
@@ -253,8 +257,29 @@ services:
       retries: 5
       start_period: 5s
 
+  imagestore:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        COMPONENT: imagestore
+    ports:
+      - "8080:8080"
+    networks:
+      hyperfaas-network:
+    volumes:
+      - imagestore-data:/app/imageDir
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "8080"]
+      interval: 3s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
 volumes:
   function-logs:
+  imagestore-data:
+    name: imagestore-data
   routingcontroller-sock:
 
 networks:

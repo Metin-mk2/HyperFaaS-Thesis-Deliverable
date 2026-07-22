@@ -33,19 +33,24 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - function-logs:/root/functions/logs
-      - ./log/:/root/log/
+      - ./log/:/app/log/
+      - ../functions:/app/functions:ro
     ports:
       - "50001:50001"
+      - "6060:6060"
     #network_mode: host
     networks:
       - hyperfaas-network
+    environment:
+      - IMAGE_STORE_ADDRESS=http://imagestore:8080
     command: [
       "./app",
       "-address=0.0.0.0:50001",
+      "-invocation-address=worker:50001",
       "-runtime=${RUNTIME_TYPE}",
       "-log-level=${LOG_LEVEL}",
       "-log-format=text",
-      "-log-file=/root/log/worker.log",
+      "-log-file=/app/log/worker.log",
       "--auto-remove=true",
       "-containerized=true",
       "-update-buffer-size=100000",
@@ -64,6 +69,8 @@ services:
       start_period: 5s
     depends_on:
       etcd:
+        condition: service_healthy
+      imagestore:
         condition: service_healthy
   leaf:
     build:
@@ -88,7 +95,7 @@ services:
       "-log-file=/app/logs/leaf.log",
       "-worker-addr=worker:50001",
       "-scale-to-zero-after=10s",
-      "-max-instances-per-worker=4",
+      "-max-instances-per-worker=1",
       "-etcd-endpoint=etcd:2379"
     ]
     develop:
@@ -157,6 +164,25 @@ services:
     depends_on:
       leaf:
         condition: service_healthy
+
+  imagestore:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        COMPONENT: imagestore
+    ports:
+      - "8080:8080"
+    networks:
+      - hyperfaas-network
+    volumes:
+      - imagestore-data:/app/imageDir
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "8080"]
+      interval: 3s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
 networks:
   hyperfaas-network:
     name: hyperfaas-network
@@ -165,4 +191,6 @@ networks:
 volumes:
   function-logs:
     name: function-logs
+  imagestore-data:
+    name: imagestore-data
   routingcontroller-sock:

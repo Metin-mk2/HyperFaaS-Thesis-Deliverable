@@ -15,6 +15,8 @@ import (
 	"github.com/3s-rg-codes/HyperFaaS/pkg/metadata"
 	"github.com/3s-rg-codes/HyperFaaS/proto/common"
 	workerpb "github.com/3s-rg-codes/HyperFaaS/proto/worker"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // The maximum queue size for the zero scale events channel.
@@ -110,6 +112,24 @@ func (c *ControlPlane) RemoveFunction(functionId string) {
 	delete(c.functions, functionId)
 }
 
+// CheckRuntime checks if there is at least one worker that can handle the function's required runtime.
+func (c *ControlPlane) CheckRuntime(functionId string) (bool, error) {
+	c.mu.RLock()
+	scaler, ok := c.functions[functionId]
+	c.mu.RUnlock()
+	if !ok {
+		return false, status.Error(codes.Unavailable, fmt.Sprintf("no scaler found for function, funcID: %s", functionId))
+	}
+
+	reqRuntime := scaler.requiredRuntime
+	for _, w := range c.workers {
+		if w.Runtime() == reqRuntime {
+			return true, nil
+		}
+	}
+	return false, status.Error(codes.FailedPrecondition, fmt.Sprintf("no worker with runtime %s available ", reqRuntime))
+}
+
 func (c *ControlPlane) HandleWorkerEvent(workerIdx int, event *dataplane.WorkerStatusEvent) {
 	c.mu.RLock()
 	scaler, ok := c.functions[event.FunctionId]
@@ -169,6 +189,8 @@ type functionAutoScaler struct {
 
 	// whether the leaf is running in a containerized environment.
 	containerized bool
+
+	requiredRuntime string
 
 	// used to start and stop instances.
 	workers []*dataplane.WorkerClient
@@ -233,6 +255,7 @@ func newFunctionAutoScaler(ctx context.Context,
 	controller := &functionAutoScaler{
 		functionID:                functionID,
 		containerized:             globalCfg.Containerized,
+		requiredRuntime:           cfg.GetRuntime(),
 		maxConcurrencyPerInstance: maxConcurrency,
 		maxInstancesPerWorker:     globalCfg.MaxInstancesPerWorker,
 		scaleToZeroAfter:          scaleToZeroAfter,
@@ -266,7 +289,7 @@ func (f *functionAutoScaler) handleMetricEvent(concurrency int64) {
 }
 
 func (f *functionAutoScaler) AutoScale() {
-	t := time.NewTicker(1 * time.Second)
+	t := time.NewTicker(10 * time.Millisecond)
 
 	for {
 		select {
@@ -325,9 +348,8 @@ func (f *functionAutoScaler) desiredInstanceCount(now time.Time, actual int, max
 
 func (f *functionAutoScaler) scaleUpTo(count int) {
 	for range count {
-		wIdx, ok := f.scheduler.PickForScale(f.snapshotWorkerState(), f.maxInstancesPerWorker)
+		wIdx, ok := f.scheduler.PickForScale(f.snapshotWorkerState(), f.maxInstancesPerWorker, f.requiredRuntime)
 		if !ok {
-			f.logger.Warn("no worker available for scaling", "function_id", f.functionID)
 			return
 		}
 		err := f.scaleUp(f.ctx, wIdx, "reconcile-scale-up")
@@ -496,7 +518,7 @@ func (f *functionAutoScaler) handleWorkerEvent(workerIdx int, event *dataplane.W
 		return
 	}
 	switch event.Event {
-	case workerpb.Event_EVENT_DOWN, workerpb.Event_EVENT_TIMEOUT:
+	case workerpb.Event_EVENT_DOWN, workerpb.Event_EVENT_TIMEOUT, workerpb.Event_EVENT_STOP:
 		f.logger.Info("removing instance", "function_id", f.functionID, "worker", workerIdx, "instance_id", event.InstanceId, "reason", event.Event)
 		f.removeInstance(workerIdx, event.InstanceId)
 	}
@@ -516,6 +538,7 @@ func (f *functionAutoScaler) snapshotWorkerState() []WorkerState {
 			Index:     i,
 			Instances: len(ws.instances),
 			InFlight:  0, // We don't track in-flight in control plane anymore. todo remove
+			Runtime:   f.workers[i].Runtime(),
 		}
 	}
 	return snapshots
@@ -532,4 +555,5 @@ func (f *functionAutoScaler) updateConfig(cfg *common.Config) {
 	if cfg.GetTimeout() > 0 {
 		f.scaleToZeroAfter = time.Duration(cfg.GetTimeout()) * time.Second
 	}
+	f.requiredRuntime = cfg.GetRuntime()
 }

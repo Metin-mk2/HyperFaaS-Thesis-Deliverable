@@ -14,6 +14,8 @@ import (
 	sharedmetrics "github.com/3s-rg-codes/HyperFaaS/pkg/metrics"
 	cr "github.com/3s-rg-codes/HyperFaaS/pkg/worker/containerRuntime"
 	"github.com/3s-rg-codes/HyperFaaS/pkg/worker/stats"
+	"github.com/3s-rg-codes/HyperFaaS/proto/common"
+	functionpb "github.com/3s-rg-codes/HyperFaaS/proto/function"
 	workerPB "github.com/3s-rg-codes/HyperFaaS/proto/worker"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -26,7 +28,9 @@ import (
 
 type Controller struct {
 	workerPB.UnimplementedWorkerServer
-	runtime           cr.ContainerRuntime
+	functionpb.UnimplementedFunctionServiceServer
+	runtime           string
+	containerRuntime  cr.ContainerRuntime
 	StatsManager      *stats.StatsManager
 	metricsSampler    *stats.MetricsSampler
 	metricsInterval   time.Duration
@@ -63,7 +67,7 @@ func (s *Controller) Start(ctx context.Context, req *workerPB.StartRequest) (*wo
 
 	s.logger.Debug("Starting container with params:", "tag", meta.Image, "memory", meta.Config.Memory, "quota", meta.Config.Cpu.Quota, "period", meta.Config.Cpu.Period)
 
-	container, err := s.runtime.Start(ctx, req.FunctionId, meta.Image.Tag, meta.Config)
+	container, err := s.containerRuntime.Start(ctx, req.FunctionId, meta.Image.Tag, meta.Config)
 
 	// Truncate the ID to the first 12 characters to match Docker's short ID format
 	shortID := container.Id
@@ -103,11 +107,15 @@ func (s *Controller) SignalReady(ctx context.Context, req *workerPB.SignalReadyR
 	return &emptypb.Empty{}, nil
 }
 
+func (s *Controller) GetRuntime(ctx context.Context, req *workerPB.RuntimeRequest) (*workerPB.RuntimeResponse, error) {
+	return &workerPB.RuntimeResponse{Runtime: s.runtime}, nil
+}
+
 func (s *Controller) Stop(ctx context.Context, req *workerPB.StopRequest) (*workerPB.StopResponse, error) {
 	if s.resourceManager != nil {
 		s.resourceManager.RemoveContainer(req.InstanceId)
 	}
-	err := s.runtime.Stop(ctx, req.InstanceId)
+	err := s.containerRuntime.Stop(ctx, req.InstanceId)
 	if err != nil {
 		s.logger.Error("Failed to stop container", "instance ID", req.InstanceId, "error", err)
 		s.StatsManager.Enqueue(stats.Event().Container(req.InstanceId).Stop().Failed())
@@ -169,6 +177,14 @@ func (s *Controller) Status(req *workerPB.StatusRequest, stream workerPB.Worker_
 	}
 }
 
+func (s *Controller) Call(ctx context.Context, req *common.CallRequest) (*common.CallResponse, error) {
+	if invoker, ok := s.containerRuntime.(cr.InProcessInvoker); ok {
+		res, err := invoker.Invoke(ctx, req.FunctionId, req)
+		return res, err
+	}
+	return nil, status.Error(codes.Unimplemented, "runtime does not support in-process invocation")
+}
+
 func (s *Controller) Metrics(ctx context.Context, req *workerPB.MetricsRequest) (*workerPB.MetricsUpdate, error) {
 	metrics, err := s.getMetricsSnapshot()
 	if err != nil {
@@ -215,7 +231,7 @@ func (s *Controller) MetricsStream(req *workerPB.MetricsRequest, stream grpc.Ser
 	}
 }
 
-func NewController(runtime cr.ContainerRuntime,
+func NewController(containerRuntime cr.ContainerRuntime,
 	statsManager *stats.StatsManager,
 	logger *slog.Logger,
 	address string,
@@ -225,12 +241,13 @@ func NewController(runtime cr.ContainerRuntime,
 	metricsInterval time.Duration,
 	workerBudgetCPU float64,
 	workerBudgetMemory uint64,
+	runtime string,
 ) *Controller {
 	metricsSampler := stats.NewMetricsSampler(containerized, logger.With("component", "metrics_sampler"))
 	var resourceManager *ResourceManager
 	var workerContainerID string
 	if containerized {
-		resourceManager = NewResourceManager(runtime, logger, metricsInterval, workerBudgetCPU, workerBudgetMemory)
+		resourceManager = NewResourceManager(containerRuntime, logger, metricsInterval, workerBudgetCPU, workerBudgetMemory)
 		if hostname, err := os.Hostname(); err == nil {
 			workerContainerID = hostname
 		} else {
@@ -238,7 +255,7 @@ func NewController(runtime cr.ContainerRuntime,
 		}
 	}
 	return &Controller{
-		runtime:           runtime,
+		containerRuntime:  containerRuntime,
 		StatsManager:      statsManager,
 		metricsSampler:    metricsSampler,
 		metricsInterval:   metricsInterval,
@@ -248,6 +265,7 @@ func NewController(runtime cr.ContainerRuntime,
 		address:           address,
 		metadataClient:    metadataClient,
 		readySignals:      readySignals,
+		runtime:           runtime,
 	}
 }
 
@@ -284,6 +302,10 @@ func (s *Controller) StartServer(ctx context.Context) {
 	}
 
 	workerPB.RegisterWorkerServer(grpcServer, s)
+	if _, ok := s.containerRuntime.(cr.InProcessInvoker); ok {
+		functionpb.RegisterFunctionServiceServer(grpcServer, s)
+		s.logger.Info("Registered FunctionService for InProcessInvoker")
+	}
 
 	s.logger.Debug("Controller Server listening on", "address", lis.Addr())
 
@@ -312,7 +334,7 @@ func (s *Controller) monitorContainerLifecycle(functionID string, c cr.Container
 	// Use a background context so monitoring continues even after the original request context expires
 	monitorCtx := context.Background()
 
-	event, err := s.runtime.MonitorContainer(monitorCtx, c.Id, functionID)
+	event, err := s.containerRuntime.MonitorContainer(monitorCtx, c.Id, functionID)
 	if err != nil {
 		s.logger.Error("Failed to monitor container", "instanceID", c.Id, "error", err)
 		return

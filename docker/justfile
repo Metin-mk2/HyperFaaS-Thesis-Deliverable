@@ -12,24 +12,34 @@ default:
 # Docker Compose Commands
 ############################
 
+# components to clean: worker, leaf, imagestore, compiler
+clean-component component="compiler":
+    docker image remove hyperfaas-{{component}}
+
 # Start small setup (1 worker, 1 leaf, 1 haproxy, 1 routing controller)
-start-small runtime_type="docker" log_level="info" *FLAGS:
+# runtime_type options: wasmtime, docker, and native
+start-small runtime_type="native" log_level="info" *FLAGS:
     @echo "Starting small HyperFaaS setup"
     RUNTIME_TYPE={{runtime_type}} LOG_LEVEL={{log_level}} docker compose -f small.yaml up --detach --remove-orphans {{FLAGS}}
 alias ss := start-small
 
 # Start medium setup (4 workers, 2 leafs, 1 haproxy, 1 routing controller)
-start-medium runtime_type="docker" log_level="info" *FLAGS:
+start-medium runtime_type="native" log_level="info" *FLAGS:
     @echo "Starting medium HyperFaaS setup"
     RUNTIME_TYPE={{runtime_type}} LOG_LEVEL={{log_level}} docker compose -f medium.yaml up --detach --remove-orphans {{FLAGS}}
 alias sm := start-medium
 
 # Start large setup (8 workers, 4 leafs, 3 haproxy, 3 routing controllers)
+# creates 2 docker, 3 wasmtime, and 3 native workers
 start-large runtime_type="docker" log_level="info" *FLAGS:
     @echo "Starting large HyperFaaS setup"
     RUNTIME_TYPE={{runtime_type}} LOG_LEVEL={{log_level}} docker compose -f large.yaml up --detach --remove-orphans {{FLAGS}}
 alias sl := start-large
 
+
+############################
+# Stop Setup
+############################
 # Stop/Down commands
 
 down-small:
@@ -63,6 +73,8 @@ restart-large runtime_type="docker" log_level="info":
     @echo "Restarting large setup"
     RUNTIME_TYPE={{runtime_type}} LOG_LEVEL={{log_level}} docker compose -f large.yaml restart
 alias rl := restart-large
+
+
 ############################
 # Logs
 ############################

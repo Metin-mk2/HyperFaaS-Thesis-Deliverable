@@ -11,12 +11,14 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/docker/docker/api/types/mount"
 
 	"github.com/google/uuid"
 
 	cr "github.com/3s-rg-codes/HyperFaaS/pkg/worker/containerRuntime"
+	"github.com/3s-rg-codes/HyperFaaS/pkg/worker/stats"
 	"github.com/3s-rg-codes/HyperFaaS/proto/common"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/events"
@@ -63,6 +65,7 @@ var forbiddenChars = regexp.MustCompile("[^a-zA-Z0-9_.-]")
 
 // NewDockerRuntime creates a new DockerRuntime instance. It can be containerized, meaning that it considers that this code will run inside a container, which changes how we address the docker API and how we manage networks.
 func NewDockerRuntime(containerized bool, autoRemove bool, workerAddress string, logger *slog.Logger, serviceName string, networkName string) *DockerRuntime {
+	fmt.Println("NewDockerRuntime")
 	var clientOpt client.Opt
 	if containerized {
 		clientOpt = client.WithHost("unix:///var/run/docker.sock")
@@ -110,15 +113,22 @@ func (d *DockerRuntime) Start(ctx context.Context, functionID string, imageTag s
 	// Start by checking if the image exists locally already
 	imageListArgs := filters.NewArgs()
 	imageListArgs.Add("reference", imageTag)
+	a := time.Now()
 	images, err := d.Cli.ImageList(ctx, image.ListOptions{Filters: imageListArgs})
+	d.logger.Info("Starting Docker image", "image", imageTag, "time", time.Since(a))
+	stats.LogMetric("docker", "", functionID, "Loading", time.Since(a))
 	if err != nil {
 		return cr.Container{}, fmt.Errorf("could not list Docker images: %v", err)
 	}
 
 	if len(images) == 0 {
 		// Pull the image from docker hub if necessary.
+		start := time.Now()
 		d.logger.Debug("Pulling image", "image", imageTag)
 		reader, err := d.Cli.ImagePull(ctx, imageTag, image.PullOptions{})
+		fmt.Println("Pulled image in", "time", time.Since(start))
+		stats.LogMetric("docker", "", functionID, "Loading", time.Since(start))
+
 		if err != nil {
 			d.logger.Error("Could not pull image", "image", imageTag, "error", err)
 			return cr.Container{}, status.Error(codes.NotFound, err.Error())
@@ -136,6 +146,7 @@ func (d *DockerRuntime) Start(ctx context.Context, functionID string, imageTag s
 	// only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed in the container name, just remove all forbidden characters
 	containerName = forbiddenChars.ReplaceAllString(containerName, "")
 
+	start := time.Now()
 	resp, err := d.Cli.ContainerCreate(ctx,
 		d.createContainerConfig(imageTag, functionID),
 		d.createHostConfig(config),
@@ -143,18 +154,23 @@ func (d *DockerRuntime) Start(ctx context.Context, functionID string, imageTag s
 		nil,
 		containerName,
 	)
+	d.logger.Info("Created container", "time:", time.Since(start), "funcID", functionID)
+	stats.LogMetric("docker", "", functionID, "Provisioning", time.Since(start))
 	if err != nil {
 		d.logger.Error("Could not create container", "image", imageTag, "error", err)
 		return cr.Container{}, err
 	}
 
-	d.logger.Debug("Starting container", "id", resp.ID, "warnings", resp.Warnings)
+	start1 := time.Now()
 	if err := d.Cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
 		return cr.Container{}, err
 	}
+	d.logger.Info("Started container", "Startzeit:", time.Since(start1), "id", resp.ID, "warnings", resp.Warnings)
+	stats.LogMetric("docker", "", functionID, "Instantiation", time.Since(start1))
 
+	start2 := time.Now()
 	internalIP, externalIP, err := d.resolveContainerAddrs(ctx, resp.ID, containerName)
-	d.logger.Debug("Resolved container address", "id", resp.ID, "internal", internalIP, "external", externalIP)
+	d.logger.Debug("Resolved container address", "time", time.Since(start2), "id", resp.ID, "internal", internalIP, "external", externalIP)
 	if err != nil {
 		return cr.Container{}, err
 	}
@@ -168,8 +184,12 @@ func (d *DockerRuntime) Stop(ctx context.Context, instanceID string) error {
 	// Check if the container exists
 	_, err := d.Cli.ContainerInspect(ctx, instanceID)
 	if err != nil {
-		d.logger.Error("Container does not exist", "id", instanceID)
-		return status.Error(codes.NotFound, err.Error())
+		if client.IsErrNotFound(err) {
+			d.logger.Debug("Container already gone, nothing to stop", "id", instanceID)
+			return nil
+		}
+		d.logger.Error("Error inspecting container during Stop", "id", instanceID, "error", err)
+		return status.Error(codes.Internal, err.Error())
 	}
 
 	// Stop the container

@@ -16,7 +16,7 @@ message CallRequest {
   // The data to pass to the function.
   bytes data = 2;
 }
-  
+
 message CallResponse {
   // The result data from the function call.
   bytes data = 1;
@@ -30,9 +30,11 @@ message Config {
   CPUConfig cpu = 2;
   int32 timeout = 3;
   int32 max_concurrency = 4;
+  string mode = 5;
+  string runtime = 6;
 }
 
-// Container CPU configuration. 
+// Container CPU configuration.
 // If the host has 2 CPUs and the container should only use 1 CPU,
 // set period to 100000 and quota to 50000.
 message CPUConfig {

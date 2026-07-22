@@ -45,3 +45,8 @@ const (
 	ContainerEventOOM
 	ContainerEventCrash
 )
+
+// InProcessInvoker is an interface for runtimes that execute functions in the same process as the worker.
+type InProcessInvoker interface {
+	Invoke(ctx context.Context, functionID string, req *common.CallRequest) (*common.CallResponse, error)
+}

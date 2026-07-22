@@ -7,12 +7,14 @@ As there is no trivial way to build the containers, run/look at the justfile for
 
 # Go Functions
 
-Every subfolder of the `go` directory is a separate function. 
-You can generate the image by running `just build-function-go <function-name>`, just make sure to generate the .pb.go files first by running `just gen-function-protos`.
+Every subfolder of the `go` directory is a separate function.
+As we do provide multiple runtimes and Go and Rust functions, you can choose your compilation target as follows:
+- Build all docker images for every language, runtime, and mode: `just build-all`
+- Build Docker images: `just build-docker-go <function-name>`
+- Build Go Plugins: `just build-plugin <function-name>`
+- Build WebAssembly module Just-In-Time (JIT) from Go: `just build-jit-go <function-name>`
+- Build WebAssembly module Just-In-Time (JIT) from Rust: `just build-jit-rust <function-name>`
+- Build WebAssembly module Ahead-of-Time (AoT): `just build-aot <function-name>`
+- Build WebAssembly module with Interpreter: `just build-interpreter <function-name>`
 
-## How it works internally
 
-The Go functions are part of the main HyperFaaS module (for our convenience when developing). This means that building the images is not trivial, however.
-Every function needs to have a `main.go` file with the default main instanceStateMap. Everything else in the corresponding instanceStateMap directory will be copied as well during the build process.
-
-If you want to understand how 

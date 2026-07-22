@@ -20,7 +20,6 @@ proto:
     protoc --proto_path=proto "proto/leaf/leaf.proto" --go_out=proto --go_opt=paths=source_relative --go-grpc_out=proto --go-grpc_opt=paths=source_relative
     protoc --proto_path=proto "proto/common/common.proto" --go_out=proto --go_opt=paths=source_relative --go-grpc_out=proto --go-grpc_opt=paths=source_relative
     protoc --proto_path=proto "proto/routingcontroller/routingcontroller.proto" --go_out=proto --go_opt=paths=source_relative --go-grpc_out=proto --go-grpc_opt=paths=source_relative
-    @just gen-function-protos
 
 gen-function-protos:
     #!/bin/bash
@@ -30,14 +29,89 @@ gen-function-protos:
         protoc --go_out=. --go_opt=paths=source_relative --go-grpc_out=. --go-grpc_opt=paths=source_relative "$proto_file";
     done
 
+build-compiler:
+    docker build -t hyperfaas-compiler -f cmd/compiler/Dockerfile .
+
+############################
+# Build Commands
+############################
+
+# Builds Docker, Go Plugins, JIT, AoT, and Interpreted functions for Go functions
+# Build IT, AoT, and Interpreted functions for Rust functions
+build-all:
+    @echo "Building all artifacts for Go functions..."
+    find ./functions/languages/go/*/ -maxdepth 0 -type d 2>/dev/null | xargs -I {} bash -c '\
+        func=$(basename "{}"); \
+        echo "==> Go: $func"; \
+        just build-plugin "$func" && \
+        just build-jit-go "$func" && \
+        just build-aot "$func" && \
+        just build-interpreter "$func" && \
+        just build-docker-go "$func"'
+    @echo "Building all artifacts for Rust functions..."
+    find ./functions/languages/rust/*/ -maxdepth 0 -type d 2>/dev/null | xargs -I {} bash -c '\
+        func=$(basename "{}"); \
+        echo "==> Rust: $func"; \
+        just build-jit-rust "$func" && \
+        just build-aot "$func" && \
+        just build-interpreter "$func"'
+
+############################
+# Build Docker
+############################
 
 # build all go functions
-build-functions-go:
-    find ./functions/go/*/ -maxdepth 0 -type d | xargs -I {} bash -c 'just build-function-go $(basename "{}")'
+build-docker-all:
+    find ./functions/go/*/ -maxdepth 0 -type d | xargs -I {} bash -c 'just build-docker-go $(basename "{}")'
 
 # build a single go function
-build-function-go function_name:
+build-docker-go function_name="sieb_go":
     docker build -t hyperfaas-{{function_name}} -f ./docker/function.Dockerfile --build-arg FUNCTION_NAME="{{function_name}}" .
+
+############################
+# Build Go Plugin
+############################
+
+build-plugin method="echo":
+    docker run -v $(pwd)/:/app hyperfaas-compiler -mode native -function {{method}}
+
+
+############################
+# Build WASM
+############################
+
+build-jit-go function="echo":
+    echo "Building Go WASM module (functions/webassembly/JIT/{{function}}.wasm)..."
+    GOOS=wasip1 GOARCH=wasm go build -ldflags "-s -w" -o functions/webassembly/JIT/{{function}}.wasm ./functions/languages/go/{{function}}/main.go
+
+build-jit-rust function="sieb_rust":
+    echo "Building Rust WASM module (functions/webassembly/JIT/{{function}}.wasm)..."
+    cargo build --manifest-path ./functions/languages/rust/{{function}}/Cargo.toml --target wasm32-wasip1 --release
+    cp ./functions/languages/rust/{{function}}/target/wasm32-wasip1/release/{{function}}.wasm functions/webassembly/JIT/{{function}}.wasm
+
+
+# You can only build AoT functions, if you already built it using JIT
+build-aot method="echo":
+    docker run -v $(pwd)/:/app hyperfaas-compiler -mode AoT -function {{method}}
+
+# You can only build interpreted functions, if you already built it using JIT
+build-interpreter method="sieb_rust":
+    docker run -v $(pwd)/:/app hyperfaas-compiler -mode Interpreter -function {{method}}
+
+
+############################
+# Image Store
+############################
+
+imagestore-uploadAll:
+     go run ../cmd/hyperfaas-cli image uploadAll
+
+imagestore-deleteAll:
+     go run ../cmd/hyperfaas-cli image deleteAll
+
+imagestore-list:
+     go run ../cmd/hyperfaas-cli image list
+
 
 ############################
 # Running Stuff

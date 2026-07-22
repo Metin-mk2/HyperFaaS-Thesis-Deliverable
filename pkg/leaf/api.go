@@ -255,6 +255,17 @@ func (s *Server) State(req *common.StateRequest, stream leafpb.Leaf_StateServer)
 	return nil
 }
 
+func (s *Server) ScheduleCall(ctx context.Context, req *common.CallRequest) (*common.CallResponse, error) {
+	if req == nil || req.FunctionId == "" {
+		return nil, status.Error(codes.InvalidArgument, "function id is required")
+	}
+	if ok, err := s.controlPlane.CheckRuntime(req.FunctionId); !ok {
+		s.logger.Error("No runtime found for function", "function_id", req.FunctionId)
+		return nil, err
+	}
+	return s.dataPlane.CallWithConnPool(ctx, req.FunctionId, req)
+}
+
 func (s *Server) handleWorkerStatus(workerIdx int, update *dataplane.WorkerStatusEvent) {
 	if update == nil || update.FunctionId == "" {
 		return
@@ -284,6 +295,10 @@ func (s *Server) ProxyBackendResolver() leafproxy.BackendResolver {
 
 		if !s.controlPlane.FunctionExists(functionID) {
 			return nil, status.Errorf(codes.NotFound, "function %s not found in control plane", functionID)
+		}
+		if ok, err := s.controlPlane.CheckRuntime(functionID); !ok {
+			s.logger.Error("No runtime worker with required runtime found", "function_id", functionID)
+			return nil, err
 		}
 		s.logger.Debug("leasing connection for function", "function_id", functionID)
 		conn, release, err := s.dataPlane.LeaseConnection(ctx, functionID)

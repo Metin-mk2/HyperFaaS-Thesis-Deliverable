@@ -4,26 +4,24 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
-	"strings"
 	"time"
 
-	"github.com/urfave/cli/v3"
+	"encoding/json"
 
-	"github.com/3s-rg-codes/HyperFaaS/pkg/metadata"
+	etcd_metadata "github.com/3s-rg-codes/HyperFaaS/pkg/metadata"
 	commonpb "github.com/3s-rg-codes/HyperFaaS/proto/common"
+	leafpb "github.com/3s-rg-codes/HyperFaaS/proto/leaf"
 	workerpb "github.com/3s-rg-codes/HyperFaaS/proto/worker"
-	"github.com/bufbuild/protocompile"
+	"github.com/urfave/cli/v3"
 	"google.golang.org/grpc"
+
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/protobuf/encoding/protojson"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/types/dynamicpb"
 )
 
 var dataFlag = &cli.StringFlag{
@@ -54,37 +52,13 @@ var etcdEndpointsFlag = &cli.StringSliceFlag{
 var metadataPrefixFlag = &cli.StringFlag{
 	Name:  "metadata-prefix",
 	Usage: "Etcd key prefix for function metadata",
-	Value: metadata.DefaultPrefix,
+	Value: etcd_metadata.DefaultPrefix,
 }
 
 var metadataDialTimeoutFlag = &cli.DurationFlag{
 	Name:  "metadata-dial-timeout",
 	Usage: "Dial timeout when connecting to etcd",
-	Value: metadata.DefaultDialTimeout,
-}
-
-var protoFileFlag = &cli.StringFlag{
-	Name:     "proto",
-	Usage:    "Path to the proto file defining the service",
-	Required: true,
-}
-
-var protoImportPathFlag = &cli.StringSliceFlag{
-	Name:  "proto-path",
-	Usage: "Additional import paths for proto dependencies (repeatable)",
-	Value: []string{},
-}
-
-var proxyMethodFlag = &cli.StringFlag{
-	Name:     "method",
-	Usage:    "Fully qualified gRPC method, e.g. package.Service/Method",
-	Required: true,
-}
-
-var proxyFunctionFlag = &cli.StringFlag{
-	Name:     "function-id",
-	Usage:    "Function ID to invoke",
-	Required: true,
+	Value: etcd_metadata.DefaultDialTimeout,
 }
 
 func main() {
@@ -206,6 +180,8 @@ func main() {
 							memoryFlag,
 							maxConcurrencyFlag,
 							functionTimeoutFlag,
+							runtimeFlag,
+							modeFlag,
 						},
 						Action: func(ctx context.Context, cmd *cli.Command) error {
 							imageTag := cmd.Args().Get(0)
@@ -257,6 +233,8 @@ func main() {
 							memoryFlag,
 							maxConcurrencyFlag,
 							functionTimeoutFlag,
+							modeFlag,
+							runtimeFlag,
 						},
 						Action: func(ctx context.Context, cmd *cli.Command) error {
 							functionID := cmd.Args().Get(0)
@@ -270,7 +248,7 @@ func main() {
 							}
 							defer func() {
 								if err := metaClient.Close(); err != nil {
-									log.Printf("warning: failed to close metadata client: %v", err)
+									log.Printf("warning: failed to close etcd-metadata client: %v", err)
 								}
 							}()
 
@@ -290,13 +268,13 @@ func main() {
 								return err
 							}
 
-							fmt.Printf("Updated function metadata for %s\n", functionID)
+							fmt.Printf("Updated function etcd-metadata for %s\n", functionID)
 							return nil
 						},
 					},
 					{
 						Name:      "delete",
-						Usage:     "delete function metadata",
+						Usage:     "delete function etcd-metadata",
 						ArgsUsage: "function ID",
 						Action: func(ctx context.Context, cmd *cli.Command) error {
 							functionID := cmd.Args().Get(0)
@@ -310,7 +288,7 @@ func main() {
 							}
 							defer func() {
 								if err := metaClient.Close(); err != nil {
-									log.Printf("warning: failed to close metadata client: %v", err)
+									log.Printf("warning: failed to close etcd-metadata client: %v", err)
 								}
 							}()
 
@@ -324,7 +302,44 @@ func main() {
 							if err := metaClient.DeleteFunction(opCtx, functionID); err != nil {
 								return err
 							}
-							fmt.Printf("Deleted function metadata for %s\n", functionID)
+							fmt.Printf("Deleted function etcd-metadata for %s\n", functionID)
+							return nil
+						},
+					},
+				},
+			},
+			{
+				Name:    "leaf",
+				Usage:   "talk to the leaf API",
+				Aliases: []string{"lf"},
+				Flags: []cli.Flag{
+					&cli.StringFlag{
+						Name:  "address",
+						Value: "localhost:50050",
+					},
+				},
+				Commands: []*cli.Command{
+					{
+						Name:      "call",
+						Usage:     "call a function",
+						ArgsUsage: "function ID",
+						Flags: []cli.Flag{
+							dataFlag,
+						},
+						Action: func(ctx context.Context, cmd *cli.Command) error {
+							funcID := cmd.Args().Get(0)
+							data := []byte(cmd.String("data"))
+							timeout := cmd.Duration("timeout")
+
+							client, _, err := createLeafClient(cmd.String("address"))
+							if err != nil {
+								return err
+							}
+							response, err := ScheduleCall(client, funcID, data, timeout)
+							if err != nil {
+								return err
+							}
+							fmt.Printf("%v\n", string(response))
 							return nil
 						},
 					},
@@ -332,59 +347,121 @@ func main() {
 			},
 			{
 				Name:  "proxy",
-				Usage: "call a function through the gRPC proxy",
+				Usage: "talk to the HAProxy gateway",
+				Flags: []cli.Flag{
+					&cli.StringFlag{
+						Name:  "address",
+						Value: "localhost:50050",
+					},
+				},
 				Commands: []*cli.Command{
 					{
-						Name:  "call",
-						Usage: "invoke a gRPC method on the target function",
+						Name:      "call",
+						Usage:     "call a function",
+						ArgsUsage: "function ID",
 						Flags: []cli.Flag{
-							&cli.StringFlag{
-								Name:  "address",
-								Value: "localhost:50053",
-								Usage: "leaf gRPC proxy address",
-							},
-							protoFileFlag,
-							protoImportPathFlag,
-							proxyMethodFlag,
-							proxyFunctionFlag,
 							dataFlag,
 						},
 						Action: func(ctx context.Context, cmd *cli.Command) error {
-							funcID := cmd.String("function-id")
-							method := cmd.String("method")
-							protoFile := cmd.String("proto")
-							dataJSON := cmd.String("data")
-							if dataJSON == "" {
-								dataJSON = "{}"
+							funcID := cmd.Args().Get(0)
+							if funcID == "" {
+								return errors.New("function ID is required")
 							}
+							data := []byte(cmd.String("data"))
 							timeout := cmd.Duration("timeout")
-							if timeout <= 0 {
-								timeout = 30 * time.Second
-							}
 
-							methodDesc, err := loadMethodDescriptor(protoFile, cmd.StringSlice("proto-path"), method)
+							client, conn, err := createProxyClient(cmd.String("address"))
 							if err != nil {
 								return err
 							}
+							defer func() {
+								if err := conn.Close(); err != nil {
+									log.Printf("warning: failed to close connection: %v", err)
+								}
+							}()
 
-							reqMsg := dynamicpb.NewMessage(methodDesc.Input())
-							if err := protojson.Unmarshal([]byte(dataJSON), reqMsg); err != nil {
-								return fmt.Errorf("failed to parse --data JSON: %w", err)
-							}
-
-							respMsg, err := invokeProxyMethod(ctx, cmd.String("address"), funcID, methodDesc, reqMsg, timeout)
+							response, err := ScheduleCall(client, funcID, data, timeout)
 							if err != nil {
 								return err
 							}
+							fmt.Printf("%v\n", string(response))
+							return nil
+						},
+					},
+				},
+			},
+			{
+				Name:  "image",
+				Usage: "manage images in the image store",
+				Flags: []cli.Flag{
+					&cli.StringFlag{
+						Name:  "store-address",
+						Value: "http://localhost:8080",
+						Usage: "address of the image store web server",
+					},
+				},
+				Commands: []*cli.Command{
 
-							out, err := protojson.MarshalOptions{
-								Multiline: true,
-								Indent:    "  ",
-							}.Marshal(respMsg)
-							if err != nil {
-								return fmt.Errorf("failed to marshal response: %w", err)
+					{
+						Name:  "list",
+						Usage: "list all images in the image store",
+						Action: func(ctx context.Context, cmd *cli.Command) error {
+							storeAddr := cmd.String("store-address")
+							return listImages(storeAddr)
+						},
+					},
+					{
+						Name:  "uploadAll",
+						Usage: "upload all images from local functions/ folder",
+						Action: func(ctx context.Context, cmd *cli.Command) error {
+							storeAddr := cmd.String("store-address")
+							modes := []string{"JIT", "AoT", "native", "Interpreter"}
+							extensions := map[string]string{"JIT": ".wasm", "AoT": ".cwasm", "native": ".so", "Interpreter": ".cwasm"}
+
+							for _, mode := range modes {
+								dir := filepath.Join("functions", "webassembly", mode)
+								if mode == "native" {
+									dir = filepath.Join("functions", "native")
+								}
+								functions, err := os.ReadDir(dir)
+								if err != nil {
+									continue
+								}
+								for _, function := range functions {
+									if !function.IsDir() && filepath.Ext(function.Name()) == extensions[mode] {
+										filePath := filepath.Join(dir, function.Name())
+										fmt.Printf("Uploading %s...\n", filePath)
+										if err := uploadImage(storeAddr, filePath, function.Name(), mode); err != nil {
+											fmt.Printf("Error uploading %s: %v\n", filePath, err)
+										}
+									}
+								}
 							}
-							fmt.Println(string(out))
+							fmt.Println("Upload process finished.")
+							return nil
+						},
+					},
+					{
+						Name:  "deleteAll",
+						Usage: "delete all images from the store",
+						Action: func(ctx context.Context, cmd *cli.Command) error {
+							storeAddr := cmd.String("store-address")
+							url := fmt.Sprintf("%s/delete", storeAddr)
+							req, err := http.NewRequest(http.MethodDelete, url, nil)
+							if err != nil {
+								return err
+							}
+							resp, err := http.DefaultClient.Do(req)
+							if err != nil {
+								return err
+							}
+							defer resp.Body.Close()
+
+							if resp.StatusCode != http.StatusOK {
+								body, _ := io.ReadAll(resp.Body)
+								return fmt.Errorf("deleteAll failed with status %d: %s", resp.StatusCode, string(body))
+							}
+							fmt.Println("Successfully deleted all images from the store.")
 							return nil
 						},
 					},
@@ -403,6 +480,32 @@ func main() {
 	if err := cmd.Run(context.Background(), os.Args); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// ScheduleCall schedules a call to a function by talking either to a leaf or gateway (e.g., HAProxy) API. Returns the response data.
+func ScheduleCall(client HyperFaaSClient,
+	funcID string,
+	data []byte,
+	timeout time.Duration,
+) ([]byte, error) {
+	scheduleCallReq := &commonpb.CallRequest{
+		FunctionId: funcID,
+		Data:       data,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	scheduleCallResponse, err := client.ScheduleCall(ctx, scheduleCallReq)
+	if err != nil {
+		fmt.Printf("Error scheduling call: %v", err)
+		return nil, err
+	}
+	if scheduleCallResponse.Error != nil {
+		fmt.Printf("Internal error scheduling call: %v\n", scheduleCallResponse.Error)
+		return nil, errors.New(scheduleCallResponse.Error.Message)
+	}
+	return scheduleCallResponse.Data, nil
 }
 
 // StartFunction starts a function by talking to the worker API. Returns the instance ID.
@@ -502,169 +605,6 @@ func GetWorkerMetrics(client workerpb.WorkerClient,
 	return nil
 }
 
-func loadMethodDescriptor(protoFile string, importPaths []string, fullMethod string) (protoreflect.MethodDescriptor, error) {
-	if protoFile == "" {
-		return nil, errors.New("proto file is required")
-	}
-	if fullMethod == "" {
-		return nil, errors.New("method is required")
-	}
-
-	serviceName, methodName, err := splitMethodName(fullMethod)
-	if err != nil {
-		return nil, err
-	}
-
-	absProtoFile, err := filepath.Abs(protoFile)
-	if err != nil {
-		return nil, fmt.Errorf("resolve proto path: %w", err)
-	}
-
-	searchPaths := normalizeImportPaths(filepath.Dir(absProtoFile), importPaths)
-	if len(searchPaths) == 0 {
-		searchPaths = []string{"."}
-	}
-
-	compiler := protocompile.Compiler{
-		Resolver: protocompile.WithStandardImports(&protocompile.SourceResolver{
-			ImportPaths: searchPaths,
-		}),
-	}
-
-	fileName := filepath.Base(absProtoFile)
-	files, err := compiler.Compile(context.Background(), fileName)
-	if err != nil {
-		return nil, fmt.Errorf("failed to compile proto: %w", err)
-	}
-
-	targetService := protoreflect.FullName(serviceName)
-	targetMethod := protoreflect.Name(methodName)
-
-	var descriptors []protoreflect.FileDescriptor
-	for _, f := range files {
-		descriptors = append(descriptors, f)
-	}
-
-	methodDesc := lookupMethodDescriptor(descriptors, targetService, targetMethod)
-	if methodDesc == nil {
-		return nil, fmt.Errorf("method %s not found in %s (or its imports)", fullMethod, protoFile)
-	}
-	return methodDesc, nil
-}
-
-func splitMethodName(fullMethod string) (string, string, error) {
-	fullMethod = strings.TrimPrefix(fullMethod, "/")
-	parts := strings.Split(fullMethod, "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return "", "", fmt.Errorf("method must be in the form package.Service/Method, got %q", fullMethod)
-	}
-	return parts[0], parts[1], nil
-}
-
-func normalizeImportPaths(protoDir string, extra []string) []string {
-	pathSet := make(map[string]struct{})
-	add := func(p string) {
-		if p == "" {
-			return
-		}
-		if abs, err := filepath.Abs(p); err == nil {
-			p = abs
-		}
-		if _, ok := pathSet[p]; !ok {
-			pathSet[p] = struct{}{}
-		}
-	}
-
-	add(protoDir)
-	for _, p := range extra {
-		add(p)
-	}
-	if len(pathSet) == 0 {
-		add(".")
-	}
-	paths := make([]string, 0, len(pathSet))
-	for p := range pathSet {
-		paths = append(paths, p)
-	}
-	sort.Strings(paths)
-	return paths
-}
-
-func lookupMethodDescriptor(files []protoreflect.FileDescriptor, service protoreflect.FullName, method protoreflect.Name) protoreflect.MethodDescriptor {
-	visited := make(map[string]bool)
-	for _, fd := range files {
-		if m := searchMethodInFile(fd, service, method, visited); m != nil {
-			return m
-		}
-	}
-	return nil
-}
-
-func searchMethodInFile(fd protoreflect.FileDescriptor, service protoreflect.FullName, method protoreflect.Name, visited map[string]bool) protoreflect.MethodDescriptor {
-	if fd == nil {
-		return nil
-	}
-	if visited[fd.Path()] {
-		return nil
-	}
-	visited[fd.Path()] = true
-
-	services := fd.Services()
-	for i := 0; i < services.Len(); i++ {
-		svc := services.Get(i)
-		if svc.FullName() == service {
-			if m := svc.Methods().ByName(method); m != nil {
-				return m
-			}
-		}
-	}
-
-	imports := fd.Imports()
-	for i := 0; i < imports.Len(); i++ {
-		if m := searchMethodInFile(imports.Get(i).FileDescriptor, service, method, visited); m != nil {
-			return m
-		}
-	}
-	return nil
-}
-
-func invokeProxyMethod(
-	ctx context.Context,
-	address string,
-	functionID string,
-	methodDesc protoreflect.MethodDescriptor,
-	req proto.Message,
-	timeout time.Duration,
-) (proto.Message, error) {
-	conn, err := grpc.NewClient(
-		address,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithAuthority(functionID),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("failed to dial proxy: %w", err)
-	}
-	defer func() {
-		if cerr := conn.Close(); cerr != nil {
-			log.Printf("warning: failed to close connection: %v", cerr)
-		}
-	}()
-
-	callCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	serviceDesc, ok := methodDesc.Parent().(protoreflect.ServiceDescriptor)
-	if !ok {
-		return nil, errors.New("method descriptor missing parent service information")
-	}
-	fullMethodName := fmt.Sprintf("/%s/%s", serviceDesc.FullName(), methodDesc.Name())
-	resp := dynamicpb.NewMessage(methodDesc.Output())
-	if err := conn.Invoke(callCtx, fullMethodName, req, resp); err != nil {
-		return nil, fmt.Errorf("rpc call failed: %w", err)
-	}
-	return resp, nil
-}
-
 func createWorkerClient(address string) (workerpb.WorkerClient, *grpc.ClientConn, error) {
 	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -673,18 +613,34 @@ func createWorkerClient(address string) (workerpb.WorkerClient, *grpc.ClientConn
 	return workerpb.NewWorkerClient(conn), conn, nil
 }
 
-func createMetadataClient(cmd *cli.Command) (*metadata.EtcdClient, error) {
+func createLeafClient(address string) (leafpb.LeafClient, *grpc.ClientConn, error) {
+	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return nil, nil, err
+	}
+	return leafpb.NewLeafClient(conn), conn, nil
+}
+
+func createProxyClient(address string) (leafpb.LeafClient, *grpc.ClientConn, error) {
+	return createLeafClient(address)
+}
+
+func createMetadataClient(cmd *cli.Command) (*etcd_metadata.EtcdClient, error) {
 	endpoints := cmd.StringSlice("etcd-endpoint")
 	if len(endpoints) == 0 {
 		endpoints = []string{"localhost:2379"}
 	}
 
-	opts := metadata.Options{
-		Prefix:      cmd.String("metadata-prefix"),
-		DialTimeout: cmd.Duration("metadata-dial-timeout"),
+	opts := etcd_metadata.Options{
+		Prefix:      cmd.String("etcd-metadata-prefix"),
+		DialTimeout: cmd.Duration("etcd-metadata-dial-timeout"),
 	}
 
-	return metadata.NewClient(endpoints, opts, nil)
+	return etcd_metadata.NewClient(endpoints, opts, nil)
+}
+
+type HyperFaaSClient interface {
+	ScheduleCall(context.Context, *commonpb.CallRequest, ...grpc.CallOption) (*commonpb.CallResponse, error)
 }
 
 func buildFunctionRequest(cmd *cli.Command, imageTag string) (*commonpb.CreateFunctionRequest, error) {
@@ -727,11 +683,13 @@ func buildFunctionRequest(cmd *cli.Command, imageTag string) (*commonpb.CreateFu
 			},
 			MaxConcurrency: int32(maxConcurrency),
 			Timeout:        timeoutSeconds,
+			Mode:           cmd.String("mode"),
+			Runtime:        cmd.String("runtime"),
 		},
 	}, nil
 }
 
-func buildUpdateRequest(cmd *cli.Command, client *metadata.EtcdClient, ctx context.Context, functionID string) (*commonpb.CreateFunctionRequest, error) {
+func buildUpdateRequest(cmd *cli.Command, client *etcd_metadata.EtcdClient, ctx context.Context, functionID string) (*commonpb.CreateFunctionRequest, error) {
 	meta, err := client.GetFunction(ctx, functionID)
 	if err != nil {
 		return nil, err
@@ -800,10 +758,18 @@ func buildUpdateRequest(cmd *cli.Command, client *metadata.EtcdClient, ctx conte
 		req.Config.Timeout = seconds
 	}
 
+	if cmd.IsSet("mode") {
+		req.Config.Mode = cmd.String("mode")
+	}
+
+	if cmd.IsSet("runtime") {
+		req.Config.Runtime = cmd.String("runtime")
+	}
+
 	return req, nil
 }
 
-func metadataToCreateRequest(meta *metadata.FunctionMetadata) *commonpb.CreateFunctionRequest {
+func metadataToCreateRequest(meta *etcd_metadata.FunctionMetadata) *commonpb.CreateFunctionRequest {
 	req := &commonpb.CreateFunctionRequest{
 		Image:  &commonpb.Image{},
 		Config: &commonpb.Config{Cpu: &commonpb.CPUConfig{}},
@@ -821,6 +787,8 @@ func metadataToCreateRequest(meta *metadata.FunctionMetadata) *commonpb.CreateFu
 		req.Config.Memory = meta.Config.GetMemory()
 		req.Config.MaxConcurrency = meta.Config.GetMaxConcurrency()
 		req.Config.Timeout = meta.Config.GetTimeout()
+		req.Config.Mode = meta.Config.GetMode()
+		req.Config.Runtime = meta.Config.GetRuntime()
 		if meta.Config.GetCpu() != nil {
 			req.Config.Cpu.Period = meta.Config.GetCpu().GetPeriod()
 			req.Config.Cpu.Quota = meta.Config.GetCpu().GetQuota()
@@ -828,6 +796,78 @@ func metadataToCreateRequest(meta *metadata.FunctionMetadata) *commonpb.CreateFu
 	}
 
 	return req
+}
+
+func uploadImage(storeAddr, filePath, targetName, imageType string) error {
+	file, err := os.Open(filePath)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	url := fmt.Sprintf("%s/upload/%s/%s", storeAddr, imageType, targetName)
+	resp, err := http.Post(url, "application/octet-stream", file)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("upload failed with status %d: %s", resp.StatusCode, string(body))
+	}
+
+	fmt.Printf("Successfully uploaded %s as %s\n", filePath, targetName)
+	return nil
+}
+
+type ImageFileInfo struct {
+	Name string `json:"name"`
+	Size int64  `json:"size"`
+}
+
+type ListImagesResponse struct {
+	JIT         []ImageFileInfo `json:"JIT"`
+	AoT         []ImageFileInfo `json:"AoT"`
+	Native      []ImageFileInfo `json:"native"`
+	Interpreter []ImageFileInfo `json:"Interpreter"`
+}
+
+func listImages(storeAddr string) error {
+	url := fmt.Sprintf("%s/image/", storeAddr)
+	resp, err := http.Get(url)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("list failed with status %d", resp.StatusCode)
+	}
+
+	var list ListImagesResponse
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		return err
+	}
+
+	fmt.Println("\\JIT")
+	for _, f := range list.JIT {
+		fmt.Printf("->%s %.2fMB\n", f.Name, float64(f.Size)/(1024*1024))
+	}
+	fmt.Println("\n\\AoT")
+	for _, f := range list.AoT {
+		fmt.Printf("->%s %.2fMB\n", f.Name, float64(f.Size)/(1024*1024))
+	}
+	fmt.Println("\n\\native")
+	for _, f := range list.Native {
+		fmt.Printf("->%s %.2fMB\n", f.Name, float64(f.Size)/(1024*1024))
+	}
+	fmt.Println("\n\\Interpreter")
+	for _, f := range list.Interpreter {
+		fmt.Printf("->%s %.2fMB\n", f.Name, float64(f.Size)/(1024*1024))
+	}
+
+	return nil
 }
 
 func durationToSeconds(d time.Duration) int32 {
@@ -864,5 +904,17 @@ var memoryFlag = &cli.Int64Flag{
 var maxConcurrencyFlag = &cli.Int64Flag{
 	Name:  "max-concurrency",
 	Usage: "Maximum concurrent requests per function",
-	Value: 500,
+	Value: 1500,
+}
+
+var modeFlag = &cli.StringFlag{
+	Name:  "mode",
+	Usage: "Execution mode for the function (AoT, JIT, Interpreter)",
+	Value: "AoT",
+}
+
+var runtimeFlag = &cli.StringFlag{
+	Name:  "runtime",
+	Usage: "Runtime for the function (e.g. docker, wasmtime, native)",
+	Value: "docker",
 }

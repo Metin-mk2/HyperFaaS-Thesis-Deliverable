@@ -3,6 +3,7 @@ package dataplane
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"sync"
@@ -39,6 +40,8 @@ type WorkerClient struct {
 	conn   *grpc.ClientConn
 	client workerpb.WorkerClient
 
+	runtime string
+
 	logger *slog.Logger
 
 	callTimeout  time.Duration
@@ -59,6 +62,12 @@ func NewWorkerClient(ctx context.Context, idx int, addr string, cfg config.Confi
 		return nil, err
 	}
 
+	runtime, err := getWorkerRuntime(conn)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+
 	return &WorkerClient{
 		index:        idx,
 		address:      addr,
@@ -70,7 +79,22 @@ func NewWorkerClient(ctx context.Context, idx int, addr string, cfg config.Confi
 		callTimeout:  cfg.CallTimeout,
 		startTimeout: cfg.StartTimeout,
 		stopTimeout:  cfg.StopTimeout,
+		runtime:      runtime,
 	}, nil
+}
+
+func getWorkerRuntime(conn *grpc.ClientConn) (string, error) {
+	client := workerpb.NewWorkerClient(conn)
+
+	var runtime string
+	ctx := context.Background()
+	resp, err := client.GetRuntime(ctx, &workerpb.RuntimeRequest{})
+	if err != nil {
+		return "", fmt.Errorf("Failed to get runtime from worker: %v", err)
+	}
+	runtime = resp.Runtime
+	return runtime, nil
+
 }
 
 // for testing
@@ -87,6 +111,7 @@ func NewMockWorkerClient(ctx context.Context, idx int, addr string, cfg config.C
 		callTimeout:  cfg.CallTimeout,
 		startTimeout: cfg.StartTimeout,
 		stopTimeout:  cfg.StopTimeout,
+		runtime:      "mockRuntime",
 	}, nil
 }
 
@@ -104,6 +129,10 @@ func (w *WorkerClient) Stop(ctx context.Context, req *workerpb.StopRequest) (*wo
 
 func (w *WorkerClient) Address() string {
 	return w.address
+}
+
+func (w *WorkerClient) Runtime() string {
+	return w.runtime
 }
 
 // startStatusStream starts the status stream in a goroutine if it hasn't been started yet.
@@ -258,6 +287,11 @@ func (m mockWorkerClient) Metrics(ctx context.Context, in *workerpb.MetricsReque
 // SignalReady implements worker.WorkerClient.
 func (m mockWorkerClient) SignalReady(ctx context.Context, in *workerpb.SignalReadyRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
 	return &emptypb.Empty{}, nil
+}
+
+// Info implements worker.WorkerClient.
+func (m mockWorkerClient) GetRuntime(ctx context.Context, in *workerpb.RuntimeRequest, opts ...grpc.CallOption) (*workerpb.RuntimeResponse, error) {
+	return &workerpb.RuntimeResponse{Runtime: "mockRuntime"}, nil
 }
 
 // Start implements worker.WorkerClient.

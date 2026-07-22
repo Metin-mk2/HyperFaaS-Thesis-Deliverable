@@ -1,7 +1,6 @@
 ARG GO_VERSION=1.25.5
-ARG ALPINE_VERSION=latest
 
-FROM golang:${GO_VERSION}-alpine AS builder
+FROM golang:${GO_VERSION} AS builder
 
 WORKDIR /app
 
@@ -18,19 +17,21 @@ RUN case "${COMPONENT}" in \
         go build -o app ./cmd/worker/main.go ;; \
     "leaf") \
         go build -o app ./cmd/leaf/main.go ;; \
+    "imagestore") \
+        go build -o app ./cmd/imagestore/main.go ;; \
     "routingcontroller") \
         go build -o app ./cmd/routing-controller/main.go ;; \
     *) \
         echo "Unknown component: ${COMPONENT}" && exit 1 ;; \
     esac
 
-FROM golang:${GO_VERSION}-alpine
+FROM golang:${GO_VERSION}
 
 # Install runtime dependencies based on component
 ARG COMPONENT=worker
 RUN case "${COMPONENT}" in \
-    "worker"|"leaf"|"routingcontroller") \
-        apk add --no-cache netcat-openbsd bash ;; \
+    "worker"|"leaf"|"imagestore"|"routingcontroller") \
+        apt-get update && apt-get install -y netcat-openbsd bash ;; \
     esac
 
 WORKDIR /app

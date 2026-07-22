@@ -19,6 +19,9 @@
 *.gif
 *.bmp
 *.tiff
+*.wasm
+*.cwasm
+*.csv
 #main binary
 main
 bin/
@@ -45,6 +48,7 @@ go.work
 .idea/**/usage.statistics.xml
 .idea/**/dictionaries
 .idea/**/shelf
+.idea/go.imports.xml
 
 # AWS User-specific
 .idea/**/aws.xml

@@ -12,15 +12,15 @@ RUN go mod download
 COPY . .
 COPY proto/function ./proto/function
 # Copy only the function we want to build over
-COPY functions/go/${FUNCTION_NAME} ./functions/go/${FUNCTION_NAME}
-RUN go build -o handler ./functions/go/${FUNCTION_NAME}/main.go
+COPY functions/languages/go/${FUNCTION_NAME} ./functions/languages/go/${FUNCTION_NAME}
+RUN go build -o handler ./functions/languages/go/${FUNCTION_NAME}/main.go
 
 FROM alpine:${ALPINE_VERSION}
 
 WORKDIR /root/
 COPY --from=builder /root/handler ./handler
 # Copy the whole folder over as well, just in case there is some other file we need (might be an image or whatever).
-COPY ./functions/go/${FUNCTION_NAME}/ ./
+COPY ./functions/languages/go/${FUNCTION_NAME}/ ./
 
 EXPOSE 50052
 

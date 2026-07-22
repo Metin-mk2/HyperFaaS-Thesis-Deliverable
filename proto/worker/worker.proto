@@ -74,10 +74,16 @@ message SignalReadyRequest {
   string instance_id = 1;
 }
 
+message RuntimeRequest {}
+
+message RuntimeResponse {
+  string runtime = 1;
+}
+
 service Worker {
-  // Start a new instance for the given function ID. 
+  // Start a new instance for the given function ID.
   // The function metadata must exist in etcd.
-  // A response with status code OK means that the instance is 
+  // A response with status code OK means that the instance is
   // created and ready to serve requests.
   rpc Start (StartRequest) returns (StartResponse);
 
@@ -88,7 +94,9 @@ service Worker {
   rpc Metrics (MetricsRequest) returns (MetricsUpdate);
   // Streams resource usage metrics.
   rpc MetricsStream (MetricsRequest) returns (stream MetricsUpdate);
-  // Signal that the instance is ready to serve requests. 
+  // Signal that the instance is ready to serve requests.
   // Instances must call this endpoint upon startup.
   rpc SignalReady (SignalReadyRequest) returns (google.protobuf.Empty);
+  // Returns the runtime of the worker.
+  rpc GetRuntime (RuntimeRequest) returns (RuntimeResponse);
 }

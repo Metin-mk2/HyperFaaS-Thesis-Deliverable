@@ -17,14 +17,17 @@ import (
 	cr "github.com/3s-rg-codes/HyperFaaS/pkg/worker/containerRuntime"
 	dockerRuntime "github.com/3s-rg-codes/HyperFaaS/pkg/worker/containerRuntime/docker"
 	"github.com/3s-rg-codes/HyperFaaS/pkg/worker/containerRuntime/mock"
+	"github.com/3s-rg-codes/HyperFaaS/pkg/worker/containerRuntime/native"
+	"github.com/3s-rg-codes/HyperFaaS/pkg/worker/containerRuntime/wasmtime"
 	"github.com/3s-rg-codes/HyperFaaS/pkg/worker/controller"
 )
 
 type WorkerConfig struct {
 	General struct {
-		Address         string `env:"WORKER_ADDRESS"`
-		NodeID          string `env:"NODE_ID"`
-		ListenerTimeout int    `env:"LISTENER_TIMEOUT"`
+		Address           string `env:"WORKER_ADDRESS"`
+		InvocationAddress string `env:"WORKER_INVOCATION_ADDRESS"`
+		NodeID            string `env:"NODE_ID"`
+		ListenerTimeout   int    `env:"LISTENER_TIMEOUT"`
 	}
 	Metadata struct {
 		Endpoints   []string
@@ -55,6 +58,7 @@ func parseArgs() (wc WorkerConfig) {
 	var etcdEndpoints utils.StringList
 	rNodeID := utils.GetRandomNodeID()
 	flag.StringVar(&(wc.General.Address), "address", "", "Worker address. (Env: WORKER_ADDRESS)")
+	flag.StringVar(&(wc.General.InvocationAddress), "invocation-address", "", "Invocation address for function instances. (Env: WORKER_INVOCATION_ADDRESS)")
 	flag.StringVar(&(wc.General.NodeID), "node-id", rNodeID, "Node ID to be used for logging and metrics for this node.")
 	flag.StringVar(&(wc.Runtime.Type), "runtime", "docker", "Container runtime type. (Env: RUNTIME_TYPE)")
 	flag.IntVar(&(wc.General.ListenerTimeout), "timeout", 20, "Timeout in seconds before leafnode listeners are removed from status stream updates. (Env: LISTENER_TIMEOUT)")
@@ -124,12 +128,20 @@ func main() {
 	case "mock":
 		readySignals = controller.NewReadySignals(true)
 		runtime = mock.NewMockRuntime(logger, readySignals)
+	case "native":
+		readySignals = controller.NewReadySignals(true)
+		advAddr := wc.General.InvocationAddress
+		runtime = native.NewNativeRuntime(advAddr, logger)
+	case "wasmtime":
+		readySignals = controller.NewReadySignals(true)
+		advAddr := wc.General.InvocationAddress
+		runtime = wasmtime.NewWasmtimeRuntime(advAddr, logger)
 	default:
 		logger.Error("No runtime specified")
 		os.Exit(1)
 	}
 
-	c := controller.NewController(runtime, statsManager, logger, wc.General.Address, metadataClient, readySignals, wc.Runtime.Containerized, wc.Stats.MetricsInterval, wc.Stats.BudgetCPU, uint64(wc.Stats.BudgetMemory))
+	c := controller.NewController(runtime, statsManager, logger, wc.General.Address, metadataClient, readySignals, wc.Runtime.Containerized, wc.Stats.MetricsInterval, wc.Stats.BudgetCPU, uint64(wc.Stats.BudgetMemory), wc.Runtime.Type)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
